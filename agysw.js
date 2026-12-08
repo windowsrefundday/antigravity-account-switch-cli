@@ -19,11 +19,21 @@ const CLIENT_SECRET = process.env.ANTIGRAVITY_CLIENT_SECRET || ["GOCSPX", "K58FW
 const ACCOUNTS_PATH = process.env.AGYSW_ACCOUNTS_PATH
   || join(os.homedir(), '.pi', 'agent', 'antigravity-accounts.json');
 
+const INVALID_PROJECT_PLACEHOLDERS = new Set([
+  'aicode-consumers',
+  'test-project',
+  'project-id',
+]);
+const DEFAULT_MIN_SWITCH_INTERVAL_MS = 30_000;
+const TOKEN_REUSE_BUFFER_MS = 5 * 60_000;
+const AUTO_COOLDOWN_HOURS = 4;
+
 async function readAccountsStorage() {
   try {
     const text = await fs.readFile(ACCOUNTS_PATH, 'utf8');
     const data = JSON.parse(text || '{}');
     return {
+      ...data,
       accounts: Array.isArray(data.accounts) ? data.accounts : [],
       activeIndex: data.activeIndex ?? 0,
       activeIndexByFamily: data.activeIndexByFamily || {}
@@ -32,6 +42,23 @@ async function readAccountsStorage() {
     console.error(`[agysw] Error reading accounts database: ${err.message}`);
     return { accounts: [], activeIndex: 0, activeIndexByFamily: {} };
   }
+}
+
+function isPlaceholderProject(proj) {
+  if (!proj) return false;
+  return INVALID_PROJECT_PLACEHOLDERS.has(String(proj).trim().toLowerCase());
+}
+
+function isAccountHealthy(account, now) {
+  if (!account || account.disabled) return false;
+  if (account.cooldownUntil && account.cooldownUntil > now) return false;
+  const project = account.projectId || account.cloudaicompanionProject;
+  if (isPlaceholderProject(project)) return false;
+  return true;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function writeAccountsStorage(storage) {
@@ -80,17 +107,40 @@ function writeToKeyring(payloadStr) {
   }
 }
 
-async function doSwitch(index, storage) {
+async function doSwitch(index, storage, options = {}) {
+  const { safe = false, force = false } = options;
   const account = storage.accounts[index];
   console.log(`Switching active keyring session to: ${account.email}...`);
 
+  if (safe && !force) {
+    const lastSwitchAt = storage.lastSwitchAt || 0;
+    const elapsed = Date.now() - lastSwitchAt;
+    if (elapsed < DEFAULT_MIN_SWITCH_INTERVAL_MS) {
+      const waitSec = Math.ceil((DEFAULT_MIN_SWITCH_INTERVAL_MS - elapsed) / 1000);
+      console.log(`[agysw] Safeguard: minimum switch interval active (${waitSec}s remaining). Use --force to override.`);
+      process.exit(0);
+    }
+    const jitterMs = 500 + Math.floor(Math.random() * 1500);
+    await sleep(jitterMs);
+  }
+
   try {
-    const refreshResult = await refreshAccessToken(account.refreshToken);
-    const expiryDate = new Date(Date.now() + (refreshResult.expires_in ?? 3600) * 1000).toISOString();
-    
+    let accessToken = account.accessToken;
+    let expiryDate = account.tokenExpiry;
+    const cachedExpiryMs = expiryDate ? Date.parse(expiryDate) : 0;
+    const canReuseToken = safe && accessToken && cachedExpiryMs - Date.now() > TOKEN_REUSE_BUFFER_MS;
+
+    if (!canReuseToken) {
+      const refreshResult = await refreshAccessToken(account.refreshToken);
+      accessToken = refreshResult.access_token;
+      expiryDate = new Date(Date.now() + (refreshResult.expires_in ?? 3600) * 1000).toISOString();
+      account.accessToken = accessToken;
+      account.tokenExpiry = expiryDate;
+    }
+
     const payload = {
       token: {
-        access_token: refreshResult.access_token,
+        access_token: accessToken,
         token_type: "Bearer",
         refresh_token: account.refreshToken,
         expiry: expiryDate
@@ -102,14 +152,22 @@ async function doSwitch(index, storage) {
     
     storage.activeIndex = index;
     storage.activeIndexByFamily = { ...storage.activeIndexByFamily, gemini: index, claude: index };
+    storage.lastSwitchAt = Date.now();
     storage.accounts[index].lastUsed = Date.now();
     await writeAccountsStorage(storage);
 
     console.log(`[Success] Actively switched CLI credentials to: ${account.email}`);
   } catch (err) {
+    if (safe) {
+      account.cooldownUntil = Date.now() + AUTO_COOLDOWN_HOURS * 60 * 60 * 1000;
+      await writeAccountsStorage(storage);
+      console.error(`[agysw] Safeguard: marked ${account.email} on ${AUTO_COOLDOWN_HOURS}h cooldown after error: ${err.message}`);
+      return false;
+    }
     console.error(`[Error] Failed to switch credentials: ${err.message}`);
     process.exit(1);
   }
+  return true;
 }
 
 async function main() {
@@ -125,7 +183,10 @@ Usage:
   node agysw.js switch <index|email>           - Switch to specific account
   node agysw.js rotate                         - Rotate using current strategy (default: round-robin)
   node agysw.js rotate --strategy=<s>          - Rotate with specific strategy (one-time)
+  node agysw.js rotate --safe                  - Rotate with rate-limit safeguards enabled (default)
+  node agysw.js rotate --no-safe               - Rotate with rate-limit safeguards disabled
   node agysw.js rotate --force                 - Force advance even if only one healthy account
+  node agysw.js safeguards [on|off]            - View or toggle default safeguards mode (default: on)
   node agysw.js strategy [round-robin|random|sticky|least-used]
                                                - View or set default rotation strategy
   node agysw.js cooldown [hours=4]             - Mark current exhausted, rotate to next
@@ -152,7 +213,9 @@ Usage:
   }
 
   if (command === 'switch') {
-    const target = args[1];
+    const safe = !args.includes('--no-safe') && (args.includes('--safe') || storage.safeguards !== false);
+    const force = args.includes('--force');
+    const target = args.slice(1).find(a => !a.startsWith('--'));
     if (!target) {
       console.error("Error: Please specify account index or email. Example: node agysw.js switch 1");
       process.exit(1);
@@ -171,11 +234,13 @@ Usage:
       process.exit(1);
     }
 
-    await doSwitch(index, storage);
+    const ok = await doSwitch(index, storage, { safe, force });
+    if (!ok) process.exit(1);
   }
 
   if (command === 'rotate') {
     const force = args.includes('--force');
+    const safe = !args.includes('--no-safe') && (args.includes('--safe') || storage.safeguards !== false);
     // --strategy=round-robin|random|sticky|least-used (default: round-robin)
     const strategyArg = args.find(a => a.startsWith('--strategy='));
     const strategy = strategyArg ? strategyArg.split('=')[1] : (storage.rotateStrategy || 'round-robin');
@@ -183,7 +248,7 @@ Usage:
     const now = Date.now();
     const healthyEntries = storage.accounts
       .map((a, i) => ({ a, i }))
-      .filter(({ a }) => !a.disabled && (!a.cooldownUntil || a.cooldownUntil < now));
+      .filter(({ a }) => safe ? isAccountHealthy(a, now) : (!a.disabled && (!a.cooldownUntil || a.cooldownUntil < now)));
 
     if (healthyEntries.length === 0) {
       console.error("Error: All accounts are in rate-limit cooldown. Cannot rotate.");
@@ -225,7 +290,26 @@ Usage:
       process.exit(0);
     }
 
-    await doSwitch(targetIndex, storage);
+    const ok = await doSwitch(targetIndex, storage, { safe, force });
+    if (!ok) {
+      const fallback = healthyIndices.find(i => i !== targetIndex);
+      if (fallback !== undefined && await doSwitch(fallback, storage, { safe, force: true })) {
+        process.exit(0);
+      }
+      process.exit(1);
+    }
+  }
+
+  if (command === 'safeguards') {
+    const setting = args[1];
+    if (setting === 'on' || setting === 'off') {
+      storage.safeguards = setting === 'on';
+      await writeAccountsStorage(storage);
+      console.log(`[agysw] Safeguards mode set to: ${setting}`);
+      process.exit(0);
+    }
+    console.log(`Safeguards mode: ${storage.safeguards !== false ? 'on' : 'off'}`);
+    process.exit(0);
   }
 
   if (command === 'strategy') {
