@@ -52,6 +52,7 @@ agycool() {
 | `agysw current` | Show which account is active right now |
 | `agysw switch <n\|email>` | Switch to account by index or email address |
 | `agysw rotate` | Advance to the next healthy account (uses saved strategy) |
+| `agysw safeguards [on\|off]` | View or toggle rate-limit safeguards mode *(default: on)* |
 | `agysw cooldown [hours]` | Mark current account exhausted for N hours, then rotate |
 | `agysw strategy [name]` | View or set the default rotation strategy |
 | `agysw update` | Pull the latest version from GitHub |
@@ -72,7 +73,9 @@ Set once with `agysw strategy <name>`, or override per-call with `agysw rotate -
 ```bash
 agysw strategy random              # set default
 agysw rotate --strategy=sticky     # one-time override
+agysw rotate --no-safe             # one-time disable rate-limit safeguards
 agysw rotate --force               # advance even if only one healthy account exists
+agysw safeguards off               # disable rate-limit safeguards by default
 ```
 
 ---
