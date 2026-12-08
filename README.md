@@ -48,6 +48,7 @@ agycool() {
 
 | Command | What it does |
 |---|---|
+| `agysw login [--manual] [--no-switch]` | Sign in via Google OAuth (isolated popup or manual URL paste) and save account |
 | `agysw list` | Show all accounts with active/cooldown status |
 | `agysw current` | Show which account is active right now |
 | `agysw switch <n\|email>` | Switch to account by index or email address |
