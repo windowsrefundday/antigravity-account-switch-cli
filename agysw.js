@@ -191,9 +191,10 @@ function openSignInPopup(url) {
     '--window-size=520,720',
   ], { detached: true, stdio: 'ignore' });
   // spawn errors surface asynchronously (ENOENT, spawn EACCES); without this
-  // a missing browser fails silently while the user waits for a popup.
+  // a missing browser fails silently or crashes the login flow.
   child.on('error', (err) => {
-    console.warn(`[agysw] Sign-in popup could not be launched: ${err.message}`);
+    console.warn(`[agysw] Sign-in popup could not be launched: ${err.message}. Opening system browser instead.`);
+    try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
     openBrowser(url);
   });
   child.unref();
@@ -212,15 +213,19 @@ function openSignInPopup(url) {
 
 function openBrowser(url) {
   const platform = os.platform();
-  try {
-    if (platform === 'darwin') {
-      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
-    } else if (platform === 'linux') {
-      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+  const launch = (bin, args) => {
+    try {
+      const child = spawn(bin, args, { detached: true, stdio: 'ignore' });
+      child.on('error', (err) => {
+        console.warn(`[agysw] Could not open ${bin}: ${err.message}. Copy the URL into your browser manually.`);
+      });
+      child.unref();
+    } catch {
+      // Fallback: user can copy-paste the printed URL
     }
-  } catch {
-    // Fallback: user can copy-paste the printed URL
-  }
+  };
+  if (platform === 'darwin') launch('open', [url]);
+  else if (platform === 'linux') launch('xdg-open', [url]);
 }
 
 async function exchangeAuthCode(code, codeVerifier, redirectUri) {
@@ -422,9 +427,12 @@ async function runOAuthLogin(manual = false) {
 
 async function writeAccountsStorage(storage) {
   try {
-    await fs.mkdir(dirname(ACCOUNTS_PATH), { recursive: true });
+    const dir = dirname(ACCOUNTS_PATH);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    // mkdir mode applies only to the created leaf; enforce owner-only on an
+    // existing directory and on the file itself.
+    await fs.chmod(dir, 0o700);
     await fs.writeFile(ACCOUNTS_PATH, JSON.stringify(storage, null, 2), { mode: 0o600 });
-    // mode only applies at creation; enforce owner-only on pre-existing files.
     await fs.chmod(ACCOUNTS_PATH, 0o600);
     return true;
   } catch (err) {
