@@ -53,8 +53,15 @@ let __lastRefreshGrantAt = 0;
 let __refreshChain = Promise.resolve();
 
 async function readAccountsStorage() {
+  let text;
   try {
-    const text = await fs.readFile(ACCOUNTS_PATH, 'utf8');
+    text = await fs.readFile(ACCOUNTS_PATH, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return { accounts: [], activeIndex: 0, activeIndexByFamily: {} };
+    console.error(`[agysw] Error reading accounts database: ${err.message}`);
+    throw err;
+  }
+  try {
     const data = JSON.parse(text || '{}');
     return {
       ...data,
@@ -63,8 +70,8 @@ async function readAccountsStorage() {
       activeIndexByFamily: data.activeIndexByFamily || {}
     };
   } catch (err) {
-    console.error(`[agysw] Error reading accounts database: ${err.message}`);
-    return { accounts: [], activeIndex: 0, activeIndexByFamily: {} };
+    console.error(`[agysw] Error parsing accounts database: ${err.message}`);
+    throw err;
   }
 }
 
@@ -111,6 +118,11 @@ async function waitForGoogleRefreshSlot(provider) {
 function googleErrorDetail(errorText) {
   try {
     const parsed = JSON.parse(errorText);
+    // Google wraps token-endpoint failures as {error, error_description,
+    // error_uri}; API failures nest {error: {code, message, status}}.
+    if (parsed.error && typeof parsed.error === 'object' && parsed.error.message) {
+      return `${parsed.error.message} (status ${parsed.error.status || parsed.error.code})`;
+    }
     return parsed.error_description || parsed.error || errorText;
   } catch {
     return errorText;
@@ -178,6 +190,12 @@ function openSignInPopup(url) {
     '--no-default-browser-check',
     '--window-size=520,720',
   ], { detached: true, stdio: 'ignore' });
+  // spawn errors surface asynchronously (ENOENT, spawn EACCES); without this
+  // a missing browser fails silently while the user waits for a popup.
+  child.on('error', (err) => {
+    console.warn(`[agysw] Sign-in popup could not be launched: ${err.message}`);
+    openBrowser(url);
+  });
   child.unref();
 
   return () => {
@@ -244,61 +262,45 @@ async function fetchUserEmail(accessToken) {
 }
 
 async function discoverCloudCodeProject(accessToken) {
-  try {
-    const platformEnum = os.platform() === 'darwin' ? 2 : 1;
-    const headers = {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      'User-Agent': buildAntigravityCliUserAgent(),
-      'Accept-Encoding': 'gzip',
-    };
+  const platformEnum = os.platform() === 'darwin' ? 2 : 1;
+  const metadata = { ideType: 9, platform: platformEnum, pluginType: 2 };
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    'Content-Type': 'application/json',
+    'User-Agent': buildAntigravityCliUserAgent(),
+    'Accept-Encoding': 'gzip',
+  };
 
+  const call = async (url, body) => {
     // Bounded retries with jitter — a stuck loop looks like scripted automation.
-    const MAX_RETRIES = 3;
-    let lastErr = null;
-    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const res = await fetch(LOAD_CODE_ASSIST_URL, {
+        const res = await fetch(url, {
           method: 'POST',
           headers,
-          body: JSON.stringify({
-            metadata: {
-              ideType: 9,
-              platform: platformEnum,
-              pluginType: 2,
-            },
-          }),
+          body: JSON.stringify(body),
         });
-        if (res.ok) {
-          const data = await res.json();
-          const project = data?.cloudaicompanionProject || '';
-          if (project && !isPlaceholderProject(project)) {
-            // Inline onboarding to ensure the project is usable.
-            const onboardHeaders = {
-              ...headers,
-              'X-Goog-Api-Client': 'gl-node/22.21.1',
-            };
-            await fetch(LOAD_CODE_ASSIST_URL.replace('loadCodeAssist', 'onboardUser'), {
-              method: 'POST',
-              headers: onboardHeaders,
-              body: JSON.stringify({ tier_id: 'legacy-tier', metadata: { ideType: 9, platform: platformEnum, pluginType: 2 } }),
-            }).catch(() => {});
-          }
-          return project;
-        }
-        lastErr = new Error(`HTTP ${res.status}`);
-      } catch (err) {
-        lastErr = err;
+        if (res.ok) return await res.json();
+      } catch {
+        // fall through to the next attempt
       }
-      if (attempt < MAX_RETRIES - 1) {
-        const jitterMs = 3000 + Math.random() * 4000;
-        await sleep(jitterMs);
-      }
+      if (attempt < 2) await sleep(3000 + Math.random() * 4000);
     }
-    return '';
-  } catch {
-    return '';
-  }
+    return null;
+  };
+
+  const data = await call(LOAD_CODE_ASSIST_URL, { metadata });
+  if (!data) return '';
+  const raw = data.cloudaicompanionProject;
+  const project = typeof raw === 'string' ? raw : (raw?.id || '');
+  if (!project || isPlaceholderProject(project)) return '';
+
+  // Onboard so the discovered project is actually usable; bounded like discovery.
+  await call(LOAD_CODE_ASSIST_URL.replace('loadCodeAssist', 'onboardUser'), {
+    tier_id: 'legacy-tier',
+    metadata,
+  });
+  return project;
 }
 
 async function promptLine(question) {
@@ -421,11 +423,20 @@ async function runOAuthLogin(manual = false) {
 async function writeAccountsStorage(storage) {
   try {
     await fs.mkdir(dirname(ACCOUNTS_PATH), { recursive: true });
-    await fs.writeFile(ACCOUNTS_PATH, JSON.stringify(storage, null, 2));
+    await fs.writeFile(ACCOUNTS_PATH, JSON.stringify(storage, null, 2), { mode: 0o600 });
+    // mode only applies at creation; enforce owner-only on pre-existing files.
+    await fs.chmod(ACCOUNTS_PATH, 0o600);
+    return true;
   } catch (err) {
     console.error(`[agysw] Error writing accounts database: ${err.message}`);
+    return false;
   }
 }
+
+/** Local (machine-side) switch failure — keyring or persistence, never account exhaustion. */
+class LocalSwitchError extends Error {}
+/** Thrown when the local keyring/secret-store write fails. */
+class KeyringWriteError extends LocalSwitchError {}
 
 async function refreshAccessToken(refreshToken) {
   await waitForGoogleRefreshSlot('antigravity');
@@ -458,16 +469,16 @@ function writeToKeyring(payloadStr) {
     try {
       execSync(`security add-generic-password -a "antigravity" -s "gemini" -w "${base64Payload}" -U`);
     } catch (err) {
-      throw new Error(`macOS Keychain write failed: ${err.message}`);
+      throw new KeyringWriteError(`macOS Keychain write failed: ${err.message}`);
     }
   } else if (platform === 'linux') {
     try {
       execSync(`echo -n "${base64Payload}" | secret-tool store --label="gemini" service gemini username antigravity`);
     } catch (err) {
-      throw new Error(`Linux Secret Service write failed: ${err.message}`);
+      throw new KeyringWriteError(`Linux Secret Service write failed: ${err.message}`);
     }
   } else {
-    throw new Error(`Unsupported platform: ${platform}. Only macOS and Linux are supported.`);
+    throw new KeyringWriteError(`Unsupported platform: ${platform}. Only macOS and Linux are supported.`);
   }
 }
 
@@ -513,15 +524,24 @@ async function doSwitch(index, storage, options = {}) {
     };
 
     writeToKeyring(JSON.stringify(payload));
-    
+
     storage.activeIndex = index;
     storage.activeIndexByFamily = { ...storage.activeIndexByFamily, gemini: index, claude: index };
     storage.lastSwitchAt = Date.now();
     storage.accounts[index].lastUsed = Date.now();
-    await writeAccountsStorage(storage);
+    if (!(await writeAccountsStorage(storage))) {
+      throw new LocalSwitchError(`Accounts database could not be persisted at ${ACCOUNTS_PATH}; keyring now holds credentials for ${account.email} but the pool state is stale.`);
+    }
 
     console.log(`[Success] Actively switched CLI credentials to: ${account.email}`);
+    return true;
   } catch (err) {
+    if (err instanceof LocalSwitchError) {
+      // Keyring or persistence failure is a local machine problem — the account
+      // itself is fine, so do not put it on cooldown.
+      console.error(`[Error] Local switch failure (account not marked): ${err.message}`);
+      return false;
+    }
     if (safe) {
       account.cooldownUntil = Date.now() + AUTO_COOLDOWN_HOURS * 60 * 60 * 1000;
       await writeAccountsStorage(storage);
@@ -531,7 +551,6 @@ async function doSwitch(index, storage, options = {}) {
     console.error(`[Error] Failed to switch credentials: ${err.message}`);
     process.exit(1);
   }
-  return true;
 }
 
 async function main() {
@@ -568,23 +587,15 @@ Usage:
         console.error('[Error] Google did not return a refresh_token. Try revoking prior app access or retrying.');
         process.exit(1);
       }
+      // Record the expiry before the email and project lookups so the stored
+      // value does not drift from the actual token lifetime.
+      const tokenExpiry = new Date(Date.now() + (tokens.expires_in ?? 3600) * 1000).toISOString();
       const email = await fetchUserEmail(tokens.access_token);
       const projectId = await discoverCloudCodeProject(tokens.access_token);
-      const tokenExpiry = new Date(Date.now() + (tokens.expires_in ?? 3600) * 1000).toISOString();
 
-      let storage = { accounts: [], activeIndex: 0, activeIndexByFamily: {} };
-      try {
-        const text = await fs.readFile(ACCOUNTS_PATH, 'utf8');
-        const data = JSON.parse(text || '{}');
-        storage = {
-          ...data,
-          accounts: Array.isArray(data.accounts) ? data.accounts : [],
-          activeIndex: data.activeIndex ?? 0,
-          activeIndexByFamily: data.activeIndexByFamily || {}
-        };
-      } catch {
-        // First account login: initialize fresh accounts file
-      }
+      // ENOENT → fresh pool; read/parse failure → throw, so a broken or
+      // unreadable pool is never silently replaced by a single account.
+      const storage = await readAccountsStorage();
 
       const existingIdx = email ? storage.accounts.findIndex(a => a.email === email) : -1;
       const entry = {
@@ -609,8 +620,6 @@ Usage:
         console.log(`[agysw] Added account #${targetIdx + 1}: ${entry.email}${projectId ? ` (project: ${projectId})` : ''}`);
       }
 
-      await writeAccountsStorage(storage);
-
       if (!noSwitch) {
         const payload = {
           token: {
@@ -626,9 +635,13 @@ Usage:
         storage.activeIndexByFamily = { ...storage.activeIndexByFamily, gemini: targetIdx, claude: targetIdx };
         storage.lastSwitchAt = Date.now();
         storage.accounts[targetIdx].lastUsed = Date.now();
-        await writeAccountsStorage(storage);
-        console.log(`[Success] Active keyring session switched to: ${entry.email}`);
       }
+
+      if (!(await writeAccountsStorage(storage))) {
+        console.error('[Error] Login finished but the accounts database could not be persisted; the account was NOT saved. Fix the storage path and re-run login.');
+        process.exit(1);
+      }
+      if (!noSwitch) console.log(`[Success] Active keyring session switched to: ${entry.email}`);
       process.exit(0);
     } catch (err) {
       console.error(`[Error] Login failed: ${err.message}`);
@@ -636,7 +649,13 @@ Usage:
     }
   }
 
-  const storage = await readAccountsStorage();
+  let storage;
+  try {
+    storage = await readAccountsStorage();
+  } catch (err) {
+    console.error(`[Error] Could not read the accounts database: ${err.message}`);
+    process.exit(1);
+  }
   if (storage.accounts.length === 0) {
     console.log("No accounts found in your pool. Please log in first.");
     process.exit(1);
