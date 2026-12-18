@@ -664,6 +664,45 @@ Usage:
     console.error(`[Error] Could not read the accounts database: ${err.message}`);
     process.exit(1);
   }
+
+  // These commands work without any accounts in the pool.
+  if (command === 'safeguards') {
+    const setting = args[1];
+    if (setting === 'on' || setting === 'off') {
+      storage.safeguards = setting === 'on';
+      await writeAccountsStorage(storage);
+      console.log(`[agysw] Safeguards mode set to: ${setting}`);
+      process.exit(0);
+    }
+    console.log(`Safeguards mode: ${storage.safeguards !== false ? 'on' : 'off'}`);
+    process.exit(0);
+  }
+
+  if (command === 'strategy') {
+    const newStrategy = args[1];
+    const valid = ['round-robin', 'random', 'sticky', 'least-used'];
+    if (!newStrategy || !valid.includes(newStrategy)) {
+      const current = storage.rotateStrategy || 'round-robin';
+      console.log(`Current strategy: ${current}`);
+      console.log(`Valid strategies: ${valid.join(', ')}`);
+      process.exit(0);
+    }
+    storage.rotateStrategy = newStrategy;
+    await writeAccountsStorage(storage);
+    console.log(`[agysw] Rotate strategy set to: ${newStrategy}`);
+    process.exit(0);
+  }
+
+  if (command === 'current') {
+    const idx = storage.activeIndex ?? 0;
+    const acc = storage.accounts[idx];
+    if (!acc) { console.log("No active account."); process.exit(0); }
+    const now = Date.now();
+    const cd = acc.cooldownUntil && acc.cooldownUntil > now;
+    console.log(`Active: ${idx + 1}. ${acc.email}${cd ? ` (COOLDOWN until ${new Date(acc.cooldownUntil).toLocaleTimeString()})` : ' ✓'}`);
+    process.exit(0);
+  }
+
   if (storage.accounts.length === 0) {
     console.log("No accounts found in your pool. Please log in first.");
     process.exit(1);
@@ -770,34 +809,6 @@ Usage:
     }
   }
 
-  if (command === 'safeguards') {
-    const setting = args[1];
-    if (setting === 'on' || setting === 'off') {
-      storage.safeguards = setting === 'on';
-      await writeAccountsStorage(storage);
-      console.log(`[agysw] Safeguards mode set to: ${setting}`);
-      process.exit(0);
-    }
-    console.log(`Safeguards mode: ${storage.safeguards !== false ? 'on' : 'off'}`);
-    process.exit(0);
-  }
-
-  if (command === 'strategy') {
-    // Persist the default rotate strategy
-    const newStrategy = args[1];
-    const valid = ['round-robin', 'random', 'sticky', 'least-used'];
-    if (!newStrategy || !valid.includes(newStrategy)) {
-      const current = storage.rotateStrategy || 'round-robin';
-      console.log(`Current strategy: ${current}`);
-      console.log(`Valid strategies: ${valid.join(', ')}`);
-      process.exit(0);
-    }
-    storage.rotateStrategy = newStrategy;
-    await writeAccountsStorage(storage);
-    console.log(`[agysw] Rotate strategy set to: ${newStrategy}`);
-    process.exit(0);
-  }
-
   if (command === 'cooldown') {
     // Mark current account as rate-limited and rotate to next healthy account
     const hours = parseFloat(args[1]) || 4;
@@ -827,15 +838,6 @@ Usage:
     // Pick next healthy account after current
     const next = healthyIndices.find(i => i > currentIndex) ?? healthyIndices[0];
     await doSwitch(next, storage);
-  }
-
-  if (command === 'current') {
-    const idx = storage.activeIndex ?? 0;
-    const acc = storage.accounts[idx];
-    if (!acc) { console.log("No active account."); process.exit(0); }
-    const now = Date.now();
-    const cd = acc.cooldownUntil && acc.cooldownUntil > now;
-    console.log(`Active: ${idx + 1}. ${acc.email}${cd ? ` (COOLDOWN until ${new Date(acc.cooldownUntil).toLocaleTimeString()})` : ' ✓'}`);
   }
 
   if (command === 'update') {
