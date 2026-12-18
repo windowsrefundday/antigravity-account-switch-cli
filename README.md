@@ -48,10 +48,12 @@ agycool() {
 
 | Command | What it does |
 |---|---|
+| `agysw login [--manual] [--no-switch]` | Sign in via Google OAuth (browser PKCE or manual URL paste) and save account |
 | `agysw list` | Show all accounts with active/cooldown status |
 | `agysw current` | Show which account is active right now |
 | `agysw switch <n\|email>` | Switch to account by index or email address |
 | `agysw rotate` | Advance to the next healthy account (uses saved strategy) |
+| `agysw safeguards [on\|off]` | View or toggle rate-limit safeguards mode *(default: on)* |
 | `agysw cooldown [hours]` | Mark current account exhausted for N hours, then rotate |
 | `agysw strategy [name]` | View or set the default rotation strategy |
 | `agysw update` | Pull the latest version from GitHub |
@@ -72,7 +74,9 @@ Set once with `agysw strategy <name>`, or override per-call with `agysw rotate -
 ```bash
 agysw strategy random              # set default
 agysw rotate --strategy=sticky     # one-time override
+agysw rotate --no-safe             # one-time disable rate-limit safeguards
 agysw rotate --force               # advance even if only one healthy account exists
+agysw safeguards off               # disable rate-limit safeguards by default
 ```
 
 ---
@@ -97,3 +101,6 @@ Cooldowns are stored in the accounts database and respected by all rotate strate
 | `AGYSW_ACCOUNTS_PATH` | `~/.pi/agent/antigravity-accounts.json` | Path to agy's accounts database |
 | `ANTIGRAVITY_CLIENT_ID` | *(bundled)* | Override the OAuth client ID |
 | `ANTIGRAVITY_CLIENT_SECRET` | *(bundled)* | Override the OAuth client secret |
+| `ANTIGRAVITY_CLI_CLIENT_VERSION` | *(auto-detect)* | Pin the CLI version in the User-Agent (defaults to the locally installed `agy` version, or the newest recorded build if none is found) |
+| `ANTIGRAVITY_CLI_CL` | *(known build)* | Override the Piper changelist advertised in the CLI User-Agent |
+| `BG_REFRESH_GOOGLE_DELAY_MS` | `0` (off) | Opt-in base gap (ms) between batch Google OAuth token refreshes, plus up to ⅓ jitter, to avoid anti-abuse limits when rotating several accounts at once |
